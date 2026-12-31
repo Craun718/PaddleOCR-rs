@@ -106,6 +106,34 @@ jobs:
       - name: Build release
         run: cargo build --locked --release --target ${{ matrix.target }} ${{ matrix.extra_args }}
 
+      - name: Verify desktop exports (Linux/macOS)
+        if: matrix.name == 'x86_64-linux' || matrix.name == 'aarch64-macos'
+        shell: bash
+        run: |
+          library="${{ matrix.output_dir }}/${{ matrix.output_file }}"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            exports=$(nm -gU "$library" | awk '{print $NF}')
+            prefix=_
+          else
+            exports=$(nm -D -g --defined-only "$library" | awk '{print $NF}')
+            prefix=
+          fi
+          for symbol in paddle_ocr_create paddle_ocr_recognize paddle_ocr_free_results; do
+            grep -Fxq "$prefix$symbol" <<< "$exports" || { echo "Missing export: $symbol" >&2; exit 1; }
+          done
+
+      - name: Verify desktop exports (Windows)
+        if: matrix.setup_msvc
+        shell: pwsh
+        run: |
+          $exports = dumpbin.exe /exports "${{ matrix.output_dir }}/${{ matrix.output_file }}"
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed" }
+          foreach ($symbol in @("paddle_ocr_create", "paddle_ocr_recognize", "paddle_ocr_free_results")) {
+            if (-not ($exports -match "^\s+\d+\s+[0-9a-f]+\s+[0-9a-f]+\s+$symbol(?:\s|$)")) {
+              throw "Missing export: $symbol"
+            }
+          }
+
       - name: Package (tar)
         if: matrix.format == 'tar'
         shell: bash
