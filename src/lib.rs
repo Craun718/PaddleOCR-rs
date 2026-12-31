@@ -697,7 +697,7 @@ impl OcrEngine {
             }
         };
 
-        let result = rec::run_recognition(&mut session, &data, width, self.rec_height, &self.rec_input, &self.rec_output)?;
+        let result = rec::run_recognition(&mut session, &data, width, self.rec_height, &self.rec_input, &self.rec_output);
 
         // Always return session to pool and notify waiters
         {
@@ -706,7 +706,7 @@ impl OcrEngine {
             self.rec_sessions_cvar.notify_one();
         }
 
-        let probs = result;
+        let probs = result?;
         Ok(decode::ctc_decode(&probs, &self.keys))
     }
 
