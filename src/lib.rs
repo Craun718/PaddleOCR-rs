@@ -777,24 +777,24 @@ impl OcrEngine {
                             None
                         } else {
                             let (x, y, width, height) = bbox_to_rect(&region.bbox);
-                            Some(OcrBlock {
+                            Some(Ok(OcrBlock {
                                 text: decoded.text,
                                 confidence: decoded.score,
                                 x,
                                 y,
                                 width,
                                 height,
-                            })
+                            }))
                         }
                     }
                     Err(PaddleOcrError::DegenerateRegion { .. }) => {
                         // Skip degenerate regions silently
                         None
                     }
-                    Err(_) => None,
+                    Err(error) => Some(Err(error)),
                 }
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         match order {
             OrderBy::Horizontal => {
