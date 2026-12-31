@@ -46,6 +46,7 @@ jobs:
             output_file: libpaddleocr_rs_onnx.so
             output_dir: target/x86_64-unknown-linux-gnu/release
             format: tar
+            extra_args: "--features ffi"
           - name: x86_64-windows
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -53,12 +54,14 @@ jobs:
             output_dir: target/x86_64-pc-windows-msvc/release
             format: zip
             setup_msvc: true
+            extra_args: "--features ffi"
           - name: aarch64-macos
             os: macos-latest
             target: aarch64-apple-darwin
             output_file: libpaddleocr_rs_onnx.dylib
             output_dir: target/aarch64-apple-darwin/release
             format: tar
+            extra_args: "--features ffi"
           - name: aarch64-android
             os: ubuntu-latest
             target: aarch64-linux-android
