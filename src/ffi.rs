@@ -18,11 +18,11 @@ use crate::error::PaddleOcrError;
 /// Result of a single text recognition operation.
 ///
 /// Contains the recognized text, confidence score, and bounding box coordinates.
-/// The caller must free `text` using `paddle_ocr_free_string`.
+/// The caller must release the array and its contained strings together using `paddle_ocr_free_results`.
 #[repr(C)]
 pub struct OcrResult {
     /// Recognized text (UTF-8 encoded, null-terminated).
-    /// Caller must free with `paddle_ocr_free_string`.
+    /// Borrowed from the result array; copy if needed beyond `paddle_ocr_free_results`.
     pub text: *mut c_char,
     /// Recognition confidence score in `[0.0, 1.0]`.
     pub confidence: f32,
@@ -341,7 +341,7 @@ pub unsafe extern "C" fn paddle_ocr_recognize(
     }
 }
 
-/// Free an array of OCR results.
+/// Free an array of OCR results, including every contained text string.
 ///
 /// # Safety
 ///
@@ -366,7 +366,7 @@ pub unsafe extern "C" fn paddle_ocr_free_results(results: *mut OcrResult, len: u
 ///
 /// # Safety
 ///
-/// `s` must have been allocated by the OCR engine (e.g., from `OcrResult.text`).
+/// `s` must be an independently allocated OCR engine string, not a result-array member.
 #[no_mangle]
 pub unsafe extern "C" fn paddle_ocr_free_string(s: *mut c_char) {
     if !s.is_null() {
