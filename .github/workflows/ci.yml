@@ -73,7 +73,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Build
-        run: cargo build --locked
+        run: cargo build --locked --features ffi
 
   build-android:
     name: Android (aarch64-linux-android)
