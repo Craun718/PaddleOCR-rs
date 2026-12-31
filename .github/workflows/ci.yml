@@ -33,6 +33,9 @@ jobs:
       - name: Check
         run: cargo check --locked
 
+      - name: Test
+        run: cargo test --locked --lib
+
   build:
     name: Build (${{ matrix.target }})
     needs: check
