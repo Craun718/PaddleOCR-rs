@@ -697,7 +697,7 @@ impl OcrEngine {
             }
         };
 
-        let result = rec::run_recognition(&mut session, &data, width, self.rec_height, &self.rec_input, &self.rec_output)?;
+        let result = rec::run_recognition(&mut session, &data, width, self.rec_height, &self.rec_input, &self.rec_output);
 
         // Always return session to pool and notify waiters
         {
@@ -706,7 +706,7 @@ impl OcrEngine {
             self.rec_sessions_cvar.notify_one();
         }
 
-        let probs = result;
+        let probs = result?;
         Ok(decode::ctc_decode(&probs, &self.keys))
     }
 
@@ -1052,4 +1052,70 @@ impl DocOrientationClassifier {
     }
 }
 
+#[cfg(test)]
+mod rec_pool_tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
 
+    // Small ONNX model, IR 8 / opset 13. Equivalent to:
+    // input: float32[1, 3, 4, width]
+    // index: int64 scalar initializer(5)
+    // output: Gather(input, index, axis=3), float32[1, 3, 4]
+    // Width below 6 returns an ordinary ORT error; width 8 succeeds.
+    // Embedded so the regression needs no downloads or Python dependencies.
+    const REC_MODEL: &[u8] = &[
+        0x08, 0x08, 0x3a, 0x8d, 0x01, 0x0a, 0x2b, 0x0a, 0x05, 0x69, 0x6e, 0x70,
+        0x75, 0x74, 0x0a, 0x05, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x12, 0x06, 0x6f,
+        0x75, 0x74, 0x70, 0x75, 0x74, 0x22, 0x06, 0x47, 0x61, 0x74, 0x68, 0x65,
+        0x72, 0x2a, 0x0b, 0x0a, 0x04, 0x61, 0x78, 0x69, 0x73, 0x18, 0x03, 0xa0,
+        0x01, 0x02, 0x12, 0x0d, 0x72, 0x65, 0x63, 0x5f, 0x70, 0x6f, 0x6f, 0x6c,
+        0x5f, 0x74, 0x65, 0x73, 0x74, 0x2a, 0x0b, 0x10, 0x07, 0x38, 0x05, 0x42,
+        0x05, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x5a, 0x24, 0x0a, 0x05, 0x69, 0x6e,
+        0x70, 0x75, 0x74, 0x12, 0x1b, 0x0a, 0x19, 0x08, 0x01, 0x12, 0x15, 0x0a,
+        0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x03, 0x0a, 0x02, 0x08, 0x04, 0x0a,
+        0x07, 0x12, 0x05, 0x77, 0x69, 0x64, 0x74, 0x68, 0x62, 0x1c, 0x0a, 0x06,
+        0x6f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x12, 0x12, 0x0a, 0x10, 0x08, 0x01,
+        0x12, 0x0c, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x03, 0x0a, 0x02,
+        0x08, 0x04, 0x42, 0x02, 0x10, 0x0d,
+    ];
+
+    #[test]
+    fn recognition_error_returns_session_for_retry() {
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let session = || session_builder().unwrap().commit_from_memory(REC_MODEL).unwrap();
+            // Detection is not used by recognize_text. Construct exactly one
+            // recognition session regardless of the host CPU count.
+            let engine = OcrEngine {
+                det_session: Mutex::new(session()),
+                rec_sessions: Mutex::new(VecDeque::from([session()])),
+                rec_sessions_cvar: Condvar::new(),
+                det_input: "input".into(),
+                det_output: "output".into(),
+                rec_input: "input".into(),
+                rec_output: "output".into(),
+                rec_height: 4,
+                rec_width: None,
+                keys: vec!["a".into(), "b".into(), "c".into()],
+                device: AccelerationDevice::Cpu,
+            };
+            let image = DynamicImage::new_rgb8(24, 16);
+            let region = |right| TextRegion {
+                bbox: [[2.0, 2.0], [right, 2.0], [right, 10.0], [2.0, 10.0]],
+                confidence: 1.0,
+            };
+            let narrow = region(10.0);
+            let wide = region(18.0);
+            assert!(engine.recognize_text(&image, &wide).is_ok());
+            assert!(matches!(
+                engine.recognize_text(&image, &narrow),
+                Err(PaddleOcrError::Model(_))
+            ));
+            assert!(engine.recognize_text(&image, &wide).is_ok());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("recognition retry failed or did not return within 30 seconds");
+        worker.join().unwrap();
+    }
+}
