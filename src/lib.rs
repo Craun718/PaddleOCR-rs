@@ -231,7 +231,9 @@ mod runtime_tests {
         ] {
             if !enabled {
                 assert!(!device.is_available());
-                configure_session_builder(session_builder().unwrap(), device).unwrap();
+                let (_, actual) =
+                    configure_session_builder(session_builder().unwrap(), device).unwrap();
+                assert_eq!(actual, AccelerationDevice::Cpu);
             }
         }
     }
@@ -244,7 +246,7 @@ macro_rules! ep_available {
             session_builder()
                 .ok()
                 .and_then(|b| {
-                    b.with_execution_providers([<$ep>::default().build()])
+                    b.with_execution_providers([<$ep>::default().build().error_on_failure()])
                         .ok()
                 })
                 .is_some()
@@ -293,9 +295,12 @@ impl AccelerationDevice {
     ///
     /// Checks two conditions:
     /// 1. The corresponding Cargo feature flag is enabled at compile time.
-    /// 2. The ONNX Runtime execution provider can be initialized (runtime check).
+    /// 2. The ONNX Runtime execution provider can be registered with strict
+    ///    error reporting (`error_on_failure`).
     ///
-    /// `Cpu` is always available.
+    /// `Cpu` is always available. Note that even when an accelerator EP is
+    /// registered successfully, ONNX Runtime may still execute individual
+    /// unsupported graph operators on CPU.
     ///
     /// # Returns
     ///
@@ -353,37 +358,38 @@ impl AccelerationDevice {
 
 /// Configure execution providers on a session builder.
 ///
-/// If the requested EP is not available (not compiled into ORT, missing runtime
-/// libraries, or unsupported on this platform), a warning is logged and the
-/// session falls back to CPU.
+/// If the requested EP is not available (feature disabled, not compiled into
+/// ORT, missing runtime libraries, or unsupported on this platform), a warning
+/// is logged and the session falls back to CPU. Returns the configured builder
+/// together with the execution provider actually registered on it.
 fn configure_session_builder(
     builder: ort::session::builder::SessionBuilder,
     device: AccelerationDevice,
-) -> Result<ort::session::builder::SessionBuilder, PaddleOcrError> {
+) -> Result<(ort::session::builder::SessionBuilder, AccelerationDevice), PaddleOcrError> {
     macro_rules! configure_ep {
         ($feature:literal, $ep:ty) => {{
             #[cfg(feature = $feature)]
             {
                 info!("[ep] configuring {} execution provider", device);
-                let ep = <$ep>::default().build();
+                let ep = <$ep>::default().build().error_on_failure();
                 match builder.clone().with_execution_providers([ep]) {
-                    Ok(b) => Ok(b),
+                    Ok(b) => Ok((b, device)),
                     Err(e) => {
                         warn!("[ep] {} unavailable, falling back to CPU: {}", device, e);
-                        Ok(builder)
+                        Ok((builder, AccelerationDevice::Cpu))
                     }
                 }
             }
             #[cfg(not(feature = $feature))]
             {
                 warn!("[ep] {} feature disabled, falling back to CPU", device);
-                Ok(builder)
+                Ok((builder, AccelerationDevice::Cpu))
             }
         }};
     }
 
     match device {
-        AccelerationDevice::Cpu => Ok(builder),
+        AccelerationDevice::Cpu => Ok((builder, AccelerationDevice::Cpu)),
         AccelerationDevice::DirectML => configure_ep!("directml", ort::ep::DirectML),
         AccelerationDevice::Cuda => configure_ep!("cuda", ort::ep::CUDA),
         AccelerationDevice::OpenVINO => configure_ep!("openvino", ort::ep::OpenVINO),
@@ -513,10 +519,15 @@ impl OcrEngine {
     ) -> Result<Self, PaddleOcrError> {
         info!("[ocr] creating engine with device: {}", device);
 
-        let det_session = configure_session_builder(session_builder()?, device)?
-            .commit_from_memory(det_model)?;
-        let rec_session = configure_session_builder(session_builder()?, device)?
-            .commit_from_memory(rec_model)?;
+        let (mut det_builder, det_device) = configure_session_builder(session_builder()?, device)?;
+        let det_session = det_builder.commit_from_memory(det_model)?;
+        let (mut rec_builder, rec_device) = configure_session_builder(session_builder()?, device)?;
+        let rec_session = rec_builder.commit_from_memory(rec_model)?;
+        let mut actual_device = if det_device == rec_device {
+            det_device
+        } else {
+            AccelerationDevice::Cpu
+        };
 
         let det_input = det_session.inputs()[0].name().to_string();
         let det_output = det_session.outputs()[0].name().to_string();
@@ -576,10 +587,12 @@ impl OcrEngine {
         let mut sessions = VecDeque::with_capacity(pool_size);
         sessions.push_back(rec_session);
         for _ in 1..pool_size {
-            sessions.push_back(
-                configure_session_builder(session_builder()?, device)?
-                    .commit_from_memory(rec_model)?,
-            );
+            let (mut pool_builder, pool_device) =
+                configure_session_builder(session_builder()?, actual_device)?;
+            if pool_device != actual_device {
+                actual_device = AccelerationDevice::Cpu;
+            }
+            sessions.push_back(pool_builder.commit_from_memory(rec_model)?);
         }
 
         Ok(Self {
@@ -593,11 +606,15 @@ impl OcrEngine {
             rec_height,
             rec_width,
             keys,
-            device,
+            device: actual_device,
         })
     }
 
-    /// Returns the acceleration device used by this engine.
+    /// Returns the acceleration device actually registered for this engine.
+    ///
+    /// If the requested device was unavailable or its feature flag was disabled,
+    /// this returns [`AccelerationDevice::Cpu`]. Note that individual unsupported
+    /// graph operators may still fall back to CPU inside ONNX Runtime.
     ///
     /// # Example
     ///
@@ -953,8 +970,8 @@ impl DocOrientationClassifier {
     pub fn new_with_device(model_data: &[u8], device: AccelerationDevice) -> Result<Self, PaddleOcrError> {
         info!("[doc_ori] creating classifier with device: {}", device);
 
-        let session = configure_session_builder(session_builder()?, device)?
-            .commit_from_memory(model_data)?;
+        let (mut builder, actual_device) = configure_session_builder(session_builder()?, device)?;
+        let session = builder.commit_from_memory(model_data)?;
 
         let input_name = session.inputs()[0].name().to_string();
         let output_name = session.outputs()[0].name().to_string();
@@ -979,11 +996,15 @@ impl DocOrientationClassifier {
             session: Mutex::new(session),
             input_name,
             output_name,
-            device,
+            device: actual_device,
         })
     }
 
-    /// Returns the acceleration device used by this classifier.
+    /// Returns the acceleration device actually registered for this classifier.
+    ///
+    /// If the requested device was unavailable or its feature flag was disabled,
+    /// this returns [`AccelerationDevice::Cpu`]. Note that individual unsupported
+    /// graph operators may still fall back to CPU inside ONNX Runtime.
     pub fn device(&self) -> AccelerationDevice {
         self.device
     }
